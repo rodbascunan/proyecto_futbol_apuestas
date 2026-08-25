@@ -104,24 +104,30 @@ def insertar_partido_validado(liga, temporada, fecha_iso, local_nombre, visita_n
     finally:
         conn.close()
 
-if __name__ == "__main__":
-    # Limpieza preventiva de pruebas previas
+def procesar_parrilla(liga_objetivo, partidos_programados):
+    """Limpia partidos pendientes de la liga y procesa la nueva lista."""
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("DELETE FROM partidos WHERE id_partido LIKE 'ENG1_2026%'")
-    conn.execute("DELETE FROM matriz_features WHERE id_partido LIKE 'ENG1_2026%'")
+    # Limpia solo los partidos no jugados de la liga seleccionada
+    conn.execute(f"DELETE FROM partidos WHERE id_liga = '{liga_objetivo}' AND goles_home IS NULL")
+    conn.execute(f"DELETE FROM matriz_features WHERE id_liga = '{liga_objetivo}' AND goles_home IS NULL")
     conn.commit()
     conn.close()
 
-    # Programación real con cuotas exactas de la casa de apuestas
-    partidos_programados = [
-        # liga, temporada, fecha_hora, local, visita, odd_1, odd_x, odd_2
-        ("ENG1", "2026-2027", "2026-08-22 10:00", "Ipswich", "Sunderland", 2.78, 3.28, 2.73),
-        ("ENG1", "2026-2027", "2026-08-21 15:00", "Arsenal", "Coventry", 1.30, 5.80, 11.00),
-        ("ENG1", "2026-2027", "2026-08-31 15:00", "Aston Villa", "Arsenal", 3.10, 4.10, 2.40),
-        ("ENG1", "2026-2027", "2026-09-06 12:30", "Arsenal", "Chelsea", 2.05, 4.30, 3.70)
-    ]
-
-    print("\n--- CARGANDO PROGRAMACIÓN CON CUOTAS REALES DE LA CASA DE APUESTAS ---")
+    print(f"\n--- CARGANDO PROGRAMACIÓN PARA LIGA: {liga_objetivo} ---")
     for p in partidos_programados:
         insertar_partido_validado(*p)
-        
+
+if __name__ == "__main__":
+    # CONFIGURACIÓN DE LIGA Y PARTIDOS A EVALUAR
+    LIGA_ACTUAL = "CHI1" 
+    TEMPORADA = "2026"
+
+    # Lista de partidos válidos
+    programacion = [
+        # liga, temporada, fecha_hora, local, visita, odd_1, odd_x, odd_2
+        (LIGA_ACTUAL, TEMPORADA, "2026-08-28 18:00", "U. de Chile", "Colo-Colo", 2.45, 3.10, 2.90),
+        (LIGA_ACTUAL, TEMPORADA, "2026-08-30 17:30", "Coquimbo Unido", "Palestino", 2.15, 3.20, 3.30)
+    ]
+
+    procesar_parrilla(LIGA_ACTUAL, programacion)
+    
