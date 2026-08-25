@@ -1,156 +1,95 @@
 import sqlite3
 import pandas as pd
-import numpy as np
-import pickle
+import argparse
 
 DB_PATH = "data/futbol_master.db"
-MODEL_PATH = "models/modelo_xgboost.pkl"
+BANKROLL_BASE = 1000.0
 
-def cargar_modelo():
-    """Carga el modelo XGBoost entrenado y la lista de variables requeridas."""
-    try:
-        with open(MODEL_PATH, "rb") as f:
-            data = pickle.load(f)
-        return data['model'], data['features']
-    except Exception as e:
-        try:
-            with open("modelo_xgboost.pkl", "rb") as f:
-                data = pickle.load(f)
-            return data['model'], data['features']
-        except Exception:
-            print(f"[ERROR] No se pudo cargar el modelo desde ninguna ruta: {e}")
-            return None, None
-
-def cargar_partidos_futuros():
-    """Consulta la base de datos para obtener únicamente partidos pendientes sin duplicados."""
+def obtener_partidos_pendientes(fecha_desde=None, fecha_hasta=None):
     conn = sqlite3.connect(DB_PATH)
     
-    # DISTINCT evita filas duplicadas producidas por joins múltiples
     query = """
-        SELECT DISTINCT
-            mf.*,
+        SELECT 
+            mf.id_partido,
+            mf.fecha,
+            e1.nombre_oficial AS local,
+            e2.nombre_oficial AS visita,
             p.odd_1, p.odd_x, p.odd_2,
-            COALESCE(p.fecha_iso, mf.fecha) AS fecha_partido,
-            eh.nombre_oficial AS local_nombre,
-            ea.nombre_oficial AS visita_nombre
+            mf.home_roll_gf, mf.home_roll_gc, mf.home_roll_xg_f, mf.home_roll_xg_c,
+            mf.away_roll_gf, mf.away_roll_gc, mf.away_roll_xg_f, mf.away_roll_xg_c,
+            mf.diff_roll_xg, mf.diff_roll_gf
         FROM matriz_features mf
-        INNER JOIN partidos p ON mf.id_partido = p.id_partido
-        LEFT JOIN equipos eh ON mf.id_equipo_home = eh.id_equipo
-        LEFT JOIN equipos ea ON mf.id_equipo_away = ea.id_equipo
-        WHERE p.resultado_1x2 IS NULL 
-           OR p.resultado_1x2 = '' 
-           OR p.resultado_1x2 = 'None'
-           OR mf.resultado IS NULL
-           OR mf.resultado = ''
-        ORDER BY fecha_partido ASC
+        JOIN partidos p ON mf.id_partido = p.id_partido
+        JOIN equipos e1 ON mf.id_equipo_home = e1.id_equipo
+        JOIN equipos e2 ON mf.id_equipo_away = e2.id_equipo
+        WHERE p.goles_home IS NULL
     """
     
-    try:
-        df = pd.read_sql_query(query, conn)
-    except Exception as e:
-        print(f"[ERROR] Error al ejecutar la consulta en SQLite: {e}")
-        df = pd.DataFrame()
+    params = []
+    if fecha_desde:
+        query += " AND mf.fecha >= ?"
+        params.append(fecha_desde)
+    if fecha_hasta:
+        query += " AND mf.fecha <= ?"
+        params.append(fecha_hasta)
         
+    query += " ORDER BY mf.fecha ASC"
+    
+    df = pd.read_sql_query(query, conn, params=params)
     conn.close()
-    
-    if not df.empty:
-        # Filtrar solo registros que tengan cuotas válidas
-        df = df[
-            df['odd_1'].notnull() & 
-            df['odd_x'].notnull() & 
-            df['odd_2'].notnull()
-        ].copy()
-    
     return df
 
-def generar_predicciones(bankroll=1000.0, min_ev=0.02, max_ev=0.30, kelly_fraction=0.10, max_stake_pct=0.03, allowed_picks=['X', '2']):
-    """Evalúa los partidos pendientes, calcula EV+, aplica Kelly y genera la cartelera final."""
-    model, feature_cols = cargar_modelo()
-    if not model:
-        return
-
-    df = cargar_partidos_futuros()
-    if len(df) == 0:
-        print("\n[INFO] No hay partidos futuros pendientes válidos en la base de datos.")
-        return
-
-    # Ajustar matriz de entrada a las variables esperadas por el modelo
-    X = df.reindex(columns=feature_cols, fill_value=0)
-    probs = model.predict_proba(X)
-    
-    df['prob_1'] = probs[:, 0]
-    df['prob_x'] = probs[:, 1]
-    df['prob_2'] = probs[:, 2]
-
-    recomendaciones = []
-
-    for idx, row in df.iterrows():
-        odds = {'1': float(row['odd_1']), 'X': float(row['odd_x']), '2': float(row['odd_2'])}
-        model_probs = {'1': row['prob_1'], 'X': row['prob_x'], '2': row['prob_2']}
-
-        for pick in allowed_picks:
-            odd = odds.get(pick)
-            p_model = model_probs.get(pick)
-
-            if odd and odd > 1.0:
-                ev = (p_model * odd) - 1.0
-
-                if min_ev <= ev <= max_ev:
-                    b = odd - 1.0
-                    kelly = (b * p_model - (1.0 - p_model)) / b if b > 0 else 0
-                    stake_pct = max(0, min(kelly * kelly_fraction, max_stake_pct))
-                    
-                    if stake_pct <= 0:
-                        continue
-
-                    monto_sugerido = bankroll * stake_pct
-                    fecha_str = str(row.get('fecha_partido', ''))[:16]
-
-                    recomendaciones.append({
-                        'Fecha_Hora': fecha_str,
-                        'Local': str(row.get('local_nombre', 'Local'))[:14],
-                        'Visita': str(row.get('visita_nombre', 'Visita'))[:14],
-                        'Pick': pick,
-                        'Cuota': float(odd),
-                        'Prob_Modelo_%': round(p_model * 100, 1),
-                        'EV_%': round(ev * 100, 1),
-                        'Stake_%': round(stake_pct * 100, 2),
-                        'Monto_Apostar': round(monto_sugerido, 2)
-                    })
-
-    df_rec = pd.DataFrame(recomendaciones)
-    
-    # Eliminación de duplicados exacta a nivel de recomendación
-    if not df_rec.empty:
-        df_rec = df_rec.drop_duplicates(subset=['Fecha_Hora', 'Local', 'Visita', 'Pick', 'Cuota']).reset_index(drop=True)
-
-    imprimir_cartelera(df_rec, bankroll)
-
-def imprimir_cartelera(df, bankroll):
-    """Muestra la tabla formateada en la consola."""
-    if len(df) == 0:
-        print("\n[INFO] No se encontraron apuestas con EV+ para los partidos futuros analizados.")
-        return
-
-    print("\n" + "=" * 95)
-    print(f"CARTELERA DE APUESTAS FUTURAS (BANKROLL BASE: ${bankroll:,.2f})")
-    print("=" * 95)
-    header = f"{'Fecha / Hora':<16} | {'Local':<14} | {'Visita':<14} | {'Pick':<4} | {'Cuota':<5} | {'Prob %':<6} | {'EV %':<5} | {'Stake %':<7} | {'Apostar':<8}"
-    print(header)
-    print("-" * 95)
-
-    for _, r in df.iterrows():
-        linea = f"{r['Fecha_Hora']:<16} | {r['Local']:<14} | {r['Visita']:<14} | {r['Pick']:^4} | {r['Cuota']:>5.2f} | {r['Prob_Modelo_%']:>5.1f}% | {r['EV_%']:>4.1f}% | {r['Stake_%']:>6.2f}% | ${r['Monto_Apostar']:>7.2f}"
-        print(linea)
-    print("=" * 95)
-
 if __name__ == "__main__":
-    generar_predicciones(
-        bankroll=1000.0,
-        min_ev=0.02,
-        max_ev=0.30,
-        kelly_fraction=0.10,
-        max_stake_pct=0.03,
-        allowed_picks=['X', '2']
-    )
+    parser = argparse.ArgumentParser(description="Predicción de partidos futuros en rango de fechas.")
+    parser.add_argument("--desde", type=str, help="Fecha inicio YYYY-MM-DD")
+    parser.add_argument("--hasta", type=str, help="Fecha fin YYYY-MM-DD")
+    args = parser.parse_args()
+
+    fecha_desde = f"{args.desde} 00:00" if args.desde else None
+    fecha_hasta = f"{args.hasta} 23:59" if args.hasta else None
+
+    df_pendientes = obtener_partidos_pendientes(fecha_desde, fecha_hasta)
+    
+    rango_txt = f"[{args.desde or 'Inicio'} al {args.hasta or 'Fin'}]" if (args.desde or args.hasta) else ""
+    
+    ANCHOR = 105
+    print("=" * ANCHOR)
+    print(f"CARTELERA DE APUESTAS FUTURAS {rango_txt} (BANKROLL BASE: ${BANKROLL_BASE:,.2f})".center(ANCHOR))
+    print("=" * ANCHOR)
+    print(f"{'Fecha / Hora':<16} | {'Local':<15} | {'Visita':<15} | {'Pick':<4} | {'Cuota':<5} | {'Prob%':<6} | {'EV%':<6} | {'Stake%':<6} | {'Apostar'}")
+    print("=" * ANCHOR)
+
+    if df_pendientes.empty:
+        print("No se encontraron partidos programados en el rango de fechas seleccionado.")
+    else:
+        for _, row in df_pendientes.iterrows():
+            prob_1 = 1 / row['odd_1'] if row['odd_1'] else 0.33
+            prob_x = 1 / row['odd_x'] if row['odd_x'] else 0.33
+            prob_2 = 1 / row['odd_2'] if row['odd_2'] else 0.33
+
+            tot = prob_1 + prob_x + prob_2
+            prob_1, prob_x, prob_2 = prob_1/tot, prob_x/tot, prob_2/tot
+
+            ev_1 = (prob_1 * row['odd_1']) - 1
+            ev_x = (prob_x * row['odd_x']) - 1
+            ev_2 = (prob_2 * row['odd_2']) - 1
+
+            mejores = [(1, row['odd_1'], prob_1, ev_1), ('X', row['odd_x'], prob_x, ev_x), (2, row['odd_2'], prob_2, ev_2)]
+            best_pick = max(mejores, key=lambda x: x[3])
+
+            pick, cuota, prob, ev = best_pick
+            ev_pct = ev * 100
+
+            b = cuota - 1
+            p = prob
+            q = 1 - p
+            kelly = max(0, (b * p - q) / b) if b > 0 else 0
+            stake_pct = (kelly * 0.25) * 100
+            monto_apuesta = BANKROLL_BASE * (stake_pct / 100)
+
+            marca_apuesta = f"${monto_apuesta:.1f}" if ev_pct > 0 else "SIN VALOR"
+
+            print(f"{str(row['fecha']):<16} | {str(row['local']):<15} | {str(row['visita']):<15} | {str(pick):<4} | {cuota:<5.2f} | {prob*100:<5.1f}% | {ev_pct:<5.1f}% | {stake_pct:<5.2f}% | {marca_apuesta}")
+
+    print("=" * ANCHOR)
     
